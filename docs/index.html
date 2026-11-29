@@ -40,6 +40,7 @@
   .dots{display:flex;gap:3px;margin-top:3px;flex-wrap:wrap}
   .dot{width:7px;height:7px;border-radius:50%}
   .dot.early{background:var(--early)} .dot.late{background:var(--late)} .dot.day{background:var(--day)}
+  .dot.past{background:var(--muted);opacity:.45}
   .list h2{font-size:13px;color:var(--muted);margin:0 0 6px;font-weight:600}
   .gdate{font-size:12px;color:var(--muted);margin:12px 0 2px}
   .gdate:first-child{margin-top:0}
@@ -108,7 +109,8 @@
 "use strict";
 var WEEK = ["周日","周一","周二","周三","周四","周五","周六"];
 var COLOR = {"早班":"early","晚班":"late","白班":"day"};
-var EVENTS = [];
+var EVENTS = [];      // 未结束的班次：列表与日历圆点都用它
+var ALL_EVENTS = [];  // 全部班次（含 31 天内的历史）：日历画灰点用
 var view = null;
 
 function unesc(s){
@@ -205,8 +207,8 @@ function render(){
   var start = (first.getDay() + 6) % 7;
   var days = new Date(y, mo + 1, 0).getDate();
   var byDay = {};
-  for (var i = 0; i < EVENTS.length; i++){
-    var e = EVENTS[i];
+  for (var i = 0; i < ALL_EVENTS.length; i++){
+    var e = ALL_EVENTS[i];
     if (e.y === y && e.mo === mo + 1){
       (byDay[e.d] = byDay[e.d] || []).push(e);
     }
@@ -232,8 +234,10 @@ function render(){
       dots.className = "dots";
       for (var q = 0; q < list.length; q++){
         var dot = document.createElement("span");
-        dot.className = "dot " + shiftColor(list[q].summary);
-        dot.title = list[q].summary;
+        // 已结束的班次画灰点，但当天（进行中）仍是彩点
+        if (ended(list[q], today)) dot.className = "dot past";
+        else dot.className = "dot " + shiftColor(list[q].summary);
+        dot.title = list[q].summary + (ended(list[q], today) ? "（已结束）" : "");
         dots.appendChild(dot);
       }
       cell.appendChild(dots);
@@ -350,8 +354,10 @@ function boot(){
     .then(function(r){ return r.text(); })
     .then(function(text){
       var now = new Date();
-      // ics 里还留着 31 天内的历史班次，页面只列还没结束的
-      EVENTS = parseICS(text).filter(function(e){ return !ended(e, now); });
+      // ics 里还留着 31 天内的历史班次：列表只列还没结束的，
+      // 日历则把本月已结束的也画成灰点，翻月时看得到完整一个月
+      ALL_EVENTS = parseICS(text);
+      EVENTS = ALL_EVENTS.filter(function(e){ return !ended(e, now); });
       if (EVENTS.length){
         // 最早那条未结束班次所在的月，平时就是当月
         view = new Date(EVENTS[0].y, EVENTS[0].mo - 1, 1);
