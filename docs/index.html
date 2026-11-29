@@ -34,15 +34,14 @@
   .cell{min-height:50px;border-radius:9px;padding:4px 4px 3px;position:relative}
   .cell.empty{visibility:hidden}
   .cell.has{background:var(--tint);cursor:pointer}
+  .cell.has.past{opacity:.5}
   .cell .d{font-size:11px;color:var(--muted)}
   .cell.today .d{color:#fff;background:var(--accent);border-radius:50%;
     width:19px;height:19px;display:inline-flex;align-items:center;justify-content:center}
   .dots{display:flex;gap:3px;margin-top:3px;flex-wrap:wrap}
   .dot{width:7px;height:7px;border-radius:50%}
   .dot.early{background:var(--early)} .dot.late{background:var(--late)} .dot.day{background:var(--day)}
-  .dot.past{background:var(--muted);opacity:.45}
-  .list h2{font-size:13px;color:var(--muted);margin:0 0 6px;font-weight:600}
-  .gdate{font-size:12px;color:var(--muted);margin:12px 0 2px}
+  .list h2{font-size:13px;color:var(--muted);margin:0 0 6px;font-weight:600}  .gdate{font-size:12px;color:var(--muted);margin:12px 0 2px}
   .gdate:first-child{margin-top:0}
   .ev{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
   .ev:last-child{border-bottom:0}
@@ -234,12 +233,14 @@ function render(){
       dots.className = "dots";
       for (var q = 0; q < list.length; q++){
         var dot = document.createElement("span");
-        // 已结束的班次画灰点，但当天（进行中）仍是彩点
-        if (ended(list[q], today)) dot.className = "dot past";
-        else dot.className = "dot " + shiftColor(list[q].summary);
+        // 点点始终用班次颜色区分早/晚/白班，历史班次靠格子底色区分
+        dot.className = "dot " + shiftColor(list[q].summary);
         dot.title = list[q].summary + (ended(list[q], today) ? "（已结束）" : "");
         dots.appendChild(dot);
       }
+      // 全天都已结束 → 整格降透明度，一眼区分历史
+      var allPast = list.every(function(e){ return ended(e, today); });
+      if (allPast) cell.className += " past";
       cell.appendChild(dots);
       cell.setAttribute("data-key", list[0].key);
       cell.addEventListener("click", function(){
