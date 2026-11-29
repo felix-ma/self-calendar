@@ -15,7 +15,8 @@ python3 paiban.py publish       # 识别 + 生成 + 同步 + 提交推送
 python3 paiban.py recognize images/a.jpg -o /tmp/a.json   # 只识别指定图
 ```
 
-通用参数：`--all`（含历史）、`--alarm auto|off|N`（提醒），
+通用参数：`--all`（含历史）、`--alarm auto|off|N`（提醒）；
+`recognize` / `update` / `publish` 另有 `--no-cache`（不用识别缓存，全部重新识别），
 `publish` 另有 `--no-git` / `--no-caldav`。
 没设 `DEEPSEEK_API_KEY` 时 `publish` / `update` 跳过识别，沿用现有 `schedule.json`。
 
@@ -34,7 +35,12 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 
 1. **落盘**：附件复制到 `images/`，命名 `排班表_YYYY-MM-DD_MM-DD.jpg`。`images/` 已 gitignore，绝不 `git add -f`。
 2. **识别**：先只识别新图到临时文件，再合并进 `schedule.json`。
-3. **注意**：`publish` / `update` 会把 `images/` 下**全部**截图重识别并整体重写 `schedule.json`，老图读错会覆盖已确认数据；不想冒险就**不要导出 Key** 直接 `publish`，让它沿用现有数据。
+3. **缓存**：识别结果按「图片内容 + 模型 + 提示词」缓存在 `.cache/recognize.json`，
+   `publish` / `update` 重跑时老图直接用缓存，不重调模型——所以老图读错
+   不会悄悄覆盖已确认数据，这个风险只存在于**新图**。手改过 `schedule.json`
+   里的某天（识别错了纠正过）时，把 `.cache/recognize.json` 里那条 entry
+   删掉（或整份删掉），否则下次发布又把缓存里的错值写回去。
+   `--no-cache` 全部重新识别（识别完照样回写缓存）。
 4. **发布**：导出 Key 时 `publish` 一条命令跑完；也可拆成 `build` → `sync-caldav` → 手动提交推送。
 5. **核对**：`status` 看班次；线上 `schedule.ics` 里数 `BEGIN:VEVENT`。
 6. **汇报**：列出未来班次的日期、班次、门店；给页面和订阅链接；说明跳过了多少历史班次。
@@ -51,7 +57,10 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 - **绝不 DELETE 日历集合**，只删事件资源；只有用户明确要求、且确认该日历为空、URL 精确匹配那一个集合时才可以删。
 - 批量删除前先用 REPORT 把事件导出到 `~/.local/share/paiban/` 备份。
 - 用户手动拖动过的事件，重新同步会覆盖回脚本时间——这是预期行为。
-- 改代码后至少跑 `status` + `build`；同步多次应幂等（写 0 删 0）。
+- 改代码后至少跑 `status` + `build` + 两套测试（见「测试」）。
+  同步幂等靠 ETag + 内容哈希实现：远端 ETag 没变、且这次要写的内容
+  和上次一致，就跳过不写。反复同步应「写入 0，跳过全部，删除 0」；
+  缓存 `.cache/caldav.json` 丢了只会多写一遍，不会写错。
 
 ## 结构
 
@@ -62,7 +71,9 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 | `places.json` | 门店全称、地址 |
 | `commute.json` | 起点、坐标、车程、通勤方式 |
 | `docs/schedule.ics` | 生成结果，Pages 提供 |
-| `docs/index.html` | 预览页，运行时拉 ics |
+| `docs/index.html` | 预览页，运行时拉 ics，只列未结束的班次 |
+| `test_paiban.py` | 主程序回归测试 |
+| `.cache/` | 本机缓存（已 gitignore）：`recognize.json` 识别结果、`caldav.json` 同步状态 |
 
 ## 输出
 
@@ -177,10 +188,21 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 ## 测试
 
 ```bash
+python3 -m unittest test_paiban -v                     # 主程序回归测试
 .venv/bin/python -m unittest discover -s shortcut -v   # 生成器回归测试
 ```
 
-测的是 `shortcut/build_shortcut.py` 产出的 plist 结构：根键、块配对、
+主程序测试（`test_paiban.py`，只用标准库）覆盖：normalize_week（别名、跨年、
+错误信息）、_fold 折行边界、alarm_info（电动车/打车/强制 mode/上下限）、
+collect_events 的 31 天窗口边界、VALARM 形状（早班三条、晚班一条、
+UID == X-WR-ALARMUID、页面四个备注正则能匹配）、build_ics / build_alarms
+的确定性与截断、识别缓存（命中 / --no-cache / 指纹变化 / 损坏当空 / 失败落盘 /
+只存 normalize 后结果）、CalDAV 跳过逻辑（本地假 HTTP 服务器直接测 `_put_events`：
+首写全写、二次全跳过、改通勤只重写受影响事件、远端被手改会重写、
+缩小班次删除、别人的事件不动、ETag 拿不到就永远不跳过、PUT 403 中途失败也落盘）。
+测试里全部用假门店名。**改 `paiban.py` 必须跑它。**
+
+生成器测试测的是 `shortcut/build_shortcut.py` 产出的 plist 结构：根键、块配对、
 引用名与输出名一致、`WFNumberValue` 必须是字符串、Add Alarm **必须带**
 `label`/`repeatSchedule`/`ShowWhenRun`（少一个闹钟就没名字、还会弹编辑框要人选手动时间）、
 descriptor 用 `com.apple.mobiletimer`、24 小时窗口

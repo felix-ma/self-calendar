@@ -19,6 +19,8 @@ images/*.png ──recognize──> schedule.json ──build──> docs/schedu
 | `docs/schedule.ics` | 生成好的日历文件，Pages 直接提供 |
 | `docs/index.html` | 日历预览页，打开时实时读取 `schedule.ics` |
 | `images/` | 截图目录，已 gitignore，只留在本机 |
+| `test_paiban.py` | 主程序回归测试，`python3 -m unittest test_paiban -v` |
+| `.cache/` | 本机缓存（已 gitignore）：识别结果 + iCloud 同步状态，删掉只是下次多识别/多写一遍 |
 
 ## 环境与依赖
 
@@ -66,6 +68,8 @@ python3 paiban.py status      # 看未结束的班次和仓库状态
 ```
 
 `publish` 没设 `DEEPSEEK_API_KEY` 时会跳过识别，直接用现有的 `schedule.json`。
+没换过图的截图走本地缓存（`.cache/recognize.json`），不重新调模型；
+`--no-cache` 强制全部重新识别（识别完照样回写缓存）。
 也可以分步执行：
 
 ```bash
@@ -97,6 +101,8 @@ iOS 系统日历只能按「日历」上色，不支持单个事件颜色，所�
 | 排班·白班 | 粉 `#FF2D55` | 08:00–17:00 |
 
 - 第一次同步自动建日历并设色，之后只增删改事件
+- 内容没变的事件直接跳过（远端 ETag 没变 + 本地缓存的正文哈希一致），
+  重复同步只写有变化的，反复跑一遍是幂等的
 - UID 由「日期 + 班次 + 门店」哈希得到，稳定不变，改班次是原地覆盖
 - 只动 `@paiban2ics` 结尾的事件，不碰日历里的其他事件
 - iCloud 同一账号内 UID 唯一，同一个事件不要同时写进两个日历
@@ -173,7 +179,8 @@ Find / Toggle / Add 三个动作，所以文件由 `shortcut/` 生成、签名�
 - **纯标准库**：主程序免装依赖，ICS 折行、VTIMEZONE、CalDAV 都手写；
   PyYAML（取 Key）与 shortcutkit（生成快捷指令）都隔离进 `.venv`（见「环境与依赖」）
 - **`.ics` 提交进仓库**：Pages 只提供静态文件；页面每次打开都带时间戳重新拉取，不受缓存影响
-- **只生成未来班次**：文件小，手机日历也不会被历史占满
+- **滚动保留 31 天**：文件里保留「未结束 + 结束不满 31 天」的历史班次，
+  手机日历不被历史占满，最近一个月的排班随时可查
 - **按日历分色**：iOS 不支持事件级颜色，写 `COLOR` 也不认，只能拆日历
 - **提醒写进事件**：共享日历会把 `VALARM` 一起带过去；订阅日历则不会
 

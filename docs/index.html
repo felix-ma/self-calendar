@@ -95,7 +95,7 @@
       <li>Android：Google 日历网页版「其他日历 → 从网址添加」，填本页的 schedule.ics 地址</li>
       <li>只要一次性：点「下载 .ics」，用日历打开</li>
       <li>订阅会定期刷新，下载不会自动更新</li>
-      <li>提醒时间按通勤算：5 km 内电动车、更远打车；早班 / 白班早上响两次（起床洗漱 + 该出发了）</li>
+      <li>提醒时间按通勤算：5 km 内电动车、更远打车；早班 / 白班响三次（前一晚提醒 + 起床洗漱 + 该出发了），晚班只在出发前响一次</li>
       <li>iPhone 注意：订阅/导入的 .ics 只有一个颜色，系统也不会采用事件里的提醒；要按班次分色 + 逐事件提醒，请用 iCloud 共享的「排班·早班 / 晚班 / 白班」三个日历</li>
       <li>「下载闹钟快捷指令」得到 <code>paiban-alarm.shortcut</code>：iPhone 上用 Safari 下载后点开即可加入快捷指令 App。它只联网、不需要日历权限；建议设一个每天 00:05 的时间自动化并关掉「运行前询问」</li>
     </ul>
@@ -191,6 +191,10 @@ function shiftColor(summary){
 }
 function sameDay(dt, y, mo, d){
   return dt.getFullYear() === y && dt.getMonth() === mo && dt.getDate() === d;
+}
+function ended(e, now){
+  // 没有 DTEND 的按当天结束算
+  return new Date(e.y, e.mo - 1, e.d, e.eh === null ? 23 : e.eh, e.emi === null ? 59 : e.emi) <= now;
 }
 function render(){
   var y = view.getFullYear(), mo = view.getMonth();
@@ -345,12 +349,14 @@ function boot(){
   fetch("schedule.ics?t=" + Date.now(), {cache:"no-store"})
     .then(function(r){ return r.text(); })
     .then(function(text){
-      EVENTS = parseICS(text);
       var now = new Date();
+      // ics 里还留着 31 天内的历史班次，页面只列还没结束的
+      EVENTS = parseICS(text).filter(function(e){ return !ended(e, now); });
       if (EVENTS.length){
+        // 最早那条未结束班次所在的月，平时就是当月
         view = new Date(EVENTS[0].y, EVENTS[0].mo - 1, 1);
         document.getElementById("sub").textContent =
-          "共 " + EVENTS.length + " 个未结束的班次 · 提醒按通勤时间，早上班两次提醒";
+          "共 " + EVENTS.length + " 个未结束的班次 · 早班 / 白班响三次，晚班一次";
       } else {
         view = new Date(now.getFullYear(), now.getMonth(), 1);
         document.getElementById("sub").textContent = "暂无未结束的班次";

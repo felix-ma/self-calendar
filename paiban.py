@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -33,6 +34,11 @@ TZID = "Asia/Shanghai"
 TZOFF = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent
 PLACES_FILE = ROOT / "places.json"
+# 本机缓存（.cache/ 已 gitignore，不入库）：识别结果 + iCloud 同步状态。
+# 删掉没有任何副作用，只是下次多识别一遍、多写一遍。
+CACHE_DIR = ROOT / ".cache"
+RECOGNIZE_CACHE = CACHE_DIR / "recognize.json"
+SYNC_CACHE = CACHE_DIR / "caldav.json"
 
 # 班次时段（统一时段，可在 build 时覆盖）
 SHIFTS = {
@@ -83,6 +89,32 @@ PROMPT = """你是排班表识别助手。图片是一张 Excel 排班表截图�
 def die(msg: str) -> "NoReturn":  # type: ignore[name-defined]
     print(f"错误：{msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def _now() -> datetime:
+    """当前北京时间。单独成函数，测试里才能换成固定时刻。"""
+    return datetime.now(TZOFF)
+
+
+# ---------------------------------------------------------------- 缓存
+def _load_cache(path: Path, key: str) -> dict:
+    """读 .cache/ 下的 JSON：文件不存在、坏了、版本不对，都当空缓存。"""
+    empty = {"version": 1, key: {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get(key), dict):
+        return empty
+    return data
+
+
+def _save_cache(path: Path, data: dict, what: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    except OSError as e:
+        print(f"  警告：{what}写不进去（{e}），不影响本次结果", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- 识别
@@ -208,6 +240,50 @@ def normalize_week(raw: dict, today: date | None = None) -> dict:
     return {"days": out_days}
 
 
+# 识别结果缓存。publish / update 每次都把 images/ 下全部截图过一遍，老图每周重发一次：
+# 既费钱，又可能这次读错、把已经确认过的排班覆盖掉。所以按「图片内容 + 模型 + 提示词」
+# 记住结果，都没变就直接用。只存 normalize 后的 date / shift / store，不存模型原始返回
+#（那里面可能带姓名）。
+def _cache_key(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fingerprint() -> dict:
+    return {"model": MODEL, "prompt": hashlib.sha256(PROMPT.encode("utf-8")).hexdigest()[:16]}
+
+
+def _valid_days(days) -> bool:
+    """缓存条目得还是 normalize 后的形状；手改改坏了就当没有。"""
+    if not isinstance(days, list) or len(days) != 7:
+        return False
+    for d in days:
+        if (not isinstance(d, dict) or not isinstance(d.get("store"), str)
+                or d.get("shift") not in (*SHIFTS, "休息")):
+            return False
+        try:
+            date.fromisoformat(d["date"])
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _cached_week(path: Path, cache: dict) -> dict | None:
+    entry = cache["entries"].get(_cache_key(path))
+    if not isinstance(entry, dict) or any(entry.get(k) != v for k, v in _fingerprint().items()):
+        return None
+    days = entry.get("days")
+    return {"days": days} if _valid_days(days) else None
+
+
+def _remember_week(path: Path, week: dict, cache: dict) -> None:
+    cache["entries"][_cache_key(path)] = {
+        **_fingerprint(),
+        "file": path.name,
+        "cached_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "days": week["days"],
+    }
+
+
 def cmd_recognize(args) -> None:
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
@@ -216,23 +292,35 @@ def cmd_recognize(args) -> None:
     for p in images:
         if not p.exists():
             die(f"找不到图片：{p}")
+    # 默认走缓存；--no-cache 全部重新识别（识别完照样回写缓存）
+    use_cache = not getattr(args, "no_cache", False)
+    cache = _load_cache(RECOGNIZE_CACHE, "entries")
     merged: dict[str, dict] = {}
+    hits = 0
     for p in sorted(images):
-        print(f"识别 {p.name} ...", file=sys.stderr)
-        week = None
-        for attempt in range(2):
-            try:
-                week = normalize_week(recognize_image(p, key))
-                break
-            except ValueError as e:
-                if attempt == 0:
-                    print(f"  结果不完整（{e}），重试一次", file=sys.stderr)
-                else:
-                    die(str(e))
-        assert week is not None
+        week = _cached_week(p, cache) if use_cache else None
+        if week:
+            print(f"{p.name} 用缓存", file=sys.stderr)
+            hits += 1
+        else:
+            print(f"识别 {p.name} ...", file=sys.stderr)
+            for attempt in range(2):
+                try:
+                    week = normalize_week(recognize_image(p, key))
+                    break
+                except ValueError as e:
+                    if attempt == 0:
+                        print(f"  结果不完整（{e}），重试一次", file=sys.stderr)
+                    else:
+                        die(str(e))
+            assert week is not None
+            # 认完一张就落盘：中途失败，下次不用从头再来
+            _remember_week(p, week, cache)
+            _save_cache(RECOGNIZE_CACHE, cache, "识别缓存")
         for d in week["days"]:
-            if d["date"] in merged and merged[d["date"]]["shift"] != d["shift"]:
-                print(f"  警告：{d['date']} 两图班次不一致，保留后一张", file=sys.stderr)
+            if d["date"] in merged and (merged[d["date"]]["shift"] != d["shift"]
+                                        or merged[d["date"]]["store"] != d["store"]):
+                print(f"  警告：{d['date']} 两图内容不一致，保留后一张", file=sys.stderr)
             merged[d["date"]] = d
     schedule = {
         "timezone": TZID,
@@ -242,7 +330,8 @@ def cmd_recognize(args) -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(schedule, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"已写入 {out}（{len(schedule['days'])} 天）", file=sys.stderr)
+    cached = f"，{hits} 张用缓存" if hits else ""
+    print(f"已写入 {out}（{len(schedule['days'])} 天{cached}）", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- 生成
@@ -361,7 +450,7 @@ def collect_events(schedule: dict, keep_all: bool = False) -> tuple[list, int]:
     """
     days = [d for d in schedule.get("days", []) if d.get("shift") != "休息"]
     places = load_places()
-    now = datetime.now(TZOFF)
+    now = _now()
     cutoff = now - timedelta(days=RETAIN_DAYS)
     out, skipped = [], 0
     for d in sorted(days, key=lambda x: (x["date"], x["shift"])):
@@ -537,7 +626,7 @@ def build_alarms(schedule: dict, path: Path, alarm=None,
     JSON 是发布时的快照，放久了就会过期，判断必须交给运行时的快捷指令。
     """
     events, _ = collect_events(schedule, keep_all)
-    now = datetime.now(TZOFF)
+    now = _now()
     limit = now + timedelta(days=days) if days > 0 else None
     out = []
     for e in events:
@@ -567,7 +656,7 @@ def build_alarms(schedule: dict, path: Path, alarm=None,
     # 只给清单，不给「下一次该建哪个」：那是运行时的事。
     # 快捷指令用「当前时间」在 alarms[] 里挑，所以这份文件放多久都不会过期。
     data = {
-        "generated_at": datetime.now(TZOFF).strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated_at": _now().strftime("%Y-%m-%dT%H:%M:%S"),
         "timezone": TZID,
         "label_prefix": ALARM_LABEL,
         "window_days": days,
@@ -598,6 +687,8 @@ _REPORT_XML = ('<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D=
                'xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/>'
                '<C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"/>'
                '</C:filter></C:calendar-query>')
+_ETAG_XML = ('<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:">'
+             '<D:prop><D:getetag/></D:prop></D:propfind>')
 
 
 def _read_env_file(path: Path) -> dict:
@@ -620,8 +711,10 @@ def caldav_config() -> tuple[str, str]:
     return user, pwd
 
 
-def _dav(method: str, url: str, body: str | None, user: str, pwd: str,
-         depth: str = "0", ctype: str = "application/xml; charset=utf-8", timeout: int = 60):
+def _dav_full(method: str, url: str, body: str | None, user: str, pwd: str,
+              depth: str = "0", ctype: str = "application/xml; charset=utf-8",
+              timeout: int = 60) -> tuple[int, str, http.client.HTTPMessage]:
+    """返回 (状态码, 正文, 响应头)。响应头只有 PUT 之后取新 ETag 用得到。"""
     auth = base64.b64encode(f"{user}:{pwd}".encode()).decode()
     headers = {"Authorization": "Basic " + auth, "User-Agent": "paiban2ics/1.0", "Depth": depth}
     if body is not None:
@@ -630,11 +723,17 @@ def _dav(method: str, url: str, body: str | None, user: str, pwd: str,
                                  headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace")
+            return r.status, r.read().decode("utf-8", "replace"), r.headers
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")[:400]
+        return e.code, e.read().decode("utf-8", "replace")[:400], e.headers
     except urllib.error.URLError as e:
         die(f"连不上 CalDAV：{e.reason}")
+
+
+def _dav(method: str, url: str, body: str | None, user: str, pwd: str,
+         depth: str = "0", ctype: str = "application/xml; charset=utf-8", timeout: int = 60):
+    s, b, _ = _dav_full(method, url, body, user, pwd, depth, ctype, timeout)
+    return s, b
 
 
 SHIFT_CALENDARS = {
@@ -698,7 +797,26 @@ def _ensure_calendar(home: str, cals: dict, name: str, color: str,
     return url
 
 
+def _norm_etag(v) -> str:
+    """去掉引号和空白。没有就返回空串 —— 空串永远不会匹配，下次照常写。"""
+    return (v or "").strip().strip('"').strip()
+
+
+def _event_uid(text: str) -> str:
+    """从 VEVENT 正文里取 UID。VALARM 自己也有 UID，要跳过。"""
+    in_alarm = False
+    for line in text.splitlines():
+        if line == "BEGIN:VALARM":
+            in_alarm = True
+        elif line == "END:VALARM":
+            in_alarm = False
+        elif not in_alarm and line.startswith("UID:"):
+            return line[4:].strip()
+    return ""
+
+
 def caldav_events(cal_url: str, user: str, pwd: str) -> dict:
+    """返回 {事件UID: (href, ETag)}；服务器没给 ETag 时 ETag 是空串。"""
     s, b = _dav("REPORT", cal_url, _REPORT_XML, user, pwd, depth="1")
     if s not in (200, 207):
         die(f"读取日历事件失败：HTTP {s}")
@@ -708,35 +826,72 @@ def caldav_events(cal_url: str, user: str, pwd: str) -> dict:
         data = resp.find(".//C:calendar-data", NS)
         if h is None or data is None or not data.text:
             continue
-        m = re.search(r"UID:([^\r\n]+)", data.text)
-        if m:
-            out[m.group(1).strip()] = urllib.parse.urljoin(cal_url, h.text)
+        uid = _event_uid(data.text)
+        if uid:
+            et = resp.find(".//D:getetag", NS)
+            out[uid] = (urllib.parse.urljoin(cal_url, h.text),
+                        _norm_etag(et.text if et is not None else None))
     return out
 
 
+def _fetch_etag(href: str, user: str, pwd: str) -> str:
+    """PUT 的响应头里没带 ETag 时，再问服务器一次。"""
+    s, b = _dav("PROPFIND", href, _ETAG_XML, user, pwd)
+    if s not in (200, 207):
+        return ""
+    el = ET.fromstring(b).find(".//D:getetag", NS)
+    return _norm_etag(el.text if el is not None else None)
+
+
 def _put_events(cal_url: str, events: list, stamp: str, alarm,
-                user: str, pwd: str) -> tuple[int, int]:
-    existing = caldav_events(cal_url, user, pwd)
-    puts = dels = 0
+                user: str, pwd: str, cname: str) -> tuple[int, int, int]:
+    """按 UID 增删改，返回 (写入, 跳过, 删除)。
+
+    远端 ETag 还是上次写回去的那个、而且这次要写的内容没变，就不重复 PUT：
+    重复写会让共享日历的对方反复收到更新，几十个班次也要多等几十个请求。
+    两个条件缺一不可 —— 只比 ETag 会漏掉「通勤配置改了、提醒要更新」；
+    只比内容又会把对方手改过的事件当成没变。
+    """
+    existing = caldav_events(cal_url, user, pwd)  # uid -> (href, etag)
+    state_all = _load_cache(SYNC_CACHE, "calendars")
+    state = state_all["calendars"].setdefault(cname, {})
+    puts = skips = dels = 0
     desired = set()
-    for e in events:
-        desired.add(e["uid"])
-        href = existing.get(e["uid"]) or urllib.parse.urljoin(
-            cal_url, urllib.parse.quote(e["uid"], safe="@") + ".ics")
-        s, msg = _dav("PUT", href, event_ics(e, stamp, alarm), user, pwd,
-                      ctype="text/calendar; charset=utf-8")
-        if s not in (200, 201, 204):
-            die(f"写入 {e['day']} 失败：HTTP {s} {msg[:120]}")
-        puts += 1
-    for uid, href in existing.items():
-        if uid not in desired and uid.endswith("@paiban2ics"):
-            s, _ = _dav("DELETE", href, None, user, pwd)
-            if s in (200, 204, 404):
-                dels += 1
-    return puts, dels
+    try:
+        for e in events:
+            desired.add(e["uid"])
+            href, etag = existing.get(e["uid"]) or (urllib.parse.urljoin(
+                cal_url, urllib.parse.quote(e["uid"], safe="@") + ".ics"), "")
+            body = event_ics(e, stamp, alarm)
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            done = state.get(e["uid"]) or {}
+            if etag and done.get("etag") == etag and done.get("body") == digest:
+                skips += 1
+                continue
+            s, msg, headers = _dav_full("PUT", href, body, user, pwd,
+                                        ctype="text/calendar; charset=utf-8")
+            if s not in (200, 201, 204):
+                die(f"写入 {e['day']} 失败：HTTP {s} {msg[:120]}")
+            new_etag = _norm_etag(headers.get("ETag")) or _fetch_etag(href, user, pwd)
+            # 拿不到 ETag 就不记，下次照常重写 —— 宁可多写，不能漏写
+            if new_etag:
+                state[e["uid"]] = {"etag": new_etag, "body": digest}
+            else:
+                state.pop(e["uid"], None)
+            puts += 1
+        for uid, (href, _) in existing.items():
+            if uid not in desired and uid.endswith("@paiban2ics"):
+                s, _ = _dav("DELETE", href, None, user, pwd)
+                if s in (200, 204, 404):
+                    dels += 1
+                    state.pop(uid, None)
+    finally:
+        # 中途 die 也把已经写完的记下来，下次不用从头写
+        _save_cache(SYNC_CACHE, state_all, "同步状态")
+    return puts, skips, dels
 
 
-def sync_caldav(schedule: dict, keep_all: bool = False, alarm=None) -> tuple[int, int, str]:
+def sync_caldav(schedule: dict, keep_all: bool = False, alarm=None) -> tuple[int, int, int, str]:
     """每个班次写进对应颜色的日历；按 UID 增删改，只碰 @paiban2ics 事件。"""
     user, pwd = caldav_config()
     events, _ = collect_events(schedule, keep_all)
@@ -745,14 +900,15 @@ def sync_caldav(schedule: dict, keep_all: bool = False, alarm=None) -> tuple[int
     stamp = _stamp(schedule)
     home = _caldav_discover(user, pwd)
     cals = _caldav_calendars(home, user, pwd)
-    puts = dels = 0
+    puts = skips = dels = 0
     for shift, (cname, color) in SHIFT_CALENDARS.items():
         cal = _ensure_calendar(home, cals, cname, color, user, pwd)
         group = [e for e in events if e["shift"] == shift]
-        p, d = _put_events(cal, group, stamp, alarm, user, pwd)
+        p, k, d = _put_events(cal, group, stamp, alarm, user, pwd, cname)
         puts += p
+        skips += k
         dels += d
-    return puts, dels, "、".join(c for c, _ in SHIFT_CALENDARS.values())
+    return puts, skips, dels, "、".join(c for c, _ in SHIFT_CALENDARS.values())
 
 
 def cmd_build(args) -> None:
@@ -774,8 +930,9 @@ def cmd_sync(args) -> None:
     if not src.exists():
         die(f"找不到 {src}")
     schedule = json.loads(src.read_text(encoding="utf-8"))
-    puts, dels, name = sync_caldav(schedule, args.all, parse_alarm(args.alarm))
-    note = f"，删除 {dels} 个过期" if dels else ""
+    puts, skips, dels, name = sync_caldav(schedule, args.all, parse_alarm(args.alarm))
+    note = f"，{skips} 个无变化已跳过" if skips else ""
+    note += f"，删除 {dels} 个过期" if dels else ""
     print(f"已同步 {puts} 个班次到 iCloud「{name}」{note}", file=sys.stderr)
 
 
@@ -806,7 +963,8 @@ def cmd_publish(args) -> None:
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if images and key:
         cmd_recognize(argparse.Namespace(images=[str(p) for p in images],
-                                         out=str(schedule_path)))
+                                         out=str(schedule_path),
+                                         no_cache=getattr(args, "no_cache", False)))
     elif images:
         print("提示：未设置 DEEPSEEK_API_KEY，跳过识别", file=sys.stderr)
     if not schedule_path.exists():
@@ -819,8 +977,9 @@ def cmd_publish(args) -> None:
                         parse_alarm(args.alarm), args.all, getattr(args, "alarm_days", 0))
     print(f"闹钟清单：{n} 个", file=sys.stderr)
     if not args.no_caldav:
-        puts, dels, name = sync_caldav(schedule, args.all, parse_alarm(args.alarm))
-        print(f"iCloud「{name}」：写入 {puts}，删除 {dels}", file=sys.stderr)
+        puts, skips, dels, name = sync_caldav(schedule, args.all, parse_alarm(args.alarm))
+        note = f"，跳过 {skips} 个无变化" if skips else ""
+        print(f"iCloud「{name}」：写入 {puts}，删除 {dels}{note}", file=sys.stderr)
     if not args.no_git:
         _git_publish()
 
@@ -831,7 +990,7 @@ def cmd_status(args) -> None:
     if not events:
         print("没有未结束的班次")
         return
-    now = datetime.now(TZOFF)
+    now = _now()
     upcoming, past = [], []
     for e in events:
         end_dt = datetime.combine(e["day"], dtime.fromisoformat(e["cfg"]["end"]), tzinfo=TZOFF)
@@ -854,7 +1013,8 @@ def cmd_update(args) -> None:
     schedule_path = ROOT / "schedule.json"
     if images and key:
         cmd_recognize(argparse.Namespace(images=[str(p) for p in images],
-                                         out=str(schedule_path)))
+                                         out=str(schedule_path),
+                                         no_cache=getattr(args, "no_cache", False)))
     elif images:
         print("提示：未设置 DEEPSEEK_API_KEY，跳过识别，沿用已有 schedule.json", file=sys.stderr)
     if not schedule_path.exists():
@@ -875,6 +1035,7 @@ def main(argv=None) -> None:
     p = sub.add_parser("recognize", help="用多模态模型识别截图，输出 schedule.json")
     p.add_argument("images", nargs="+")
     p.add_argument("-o", "--out", default="schedule.json")
+    p.add_argument("--no-cache", action="store_true", help="不用识别缓存，全部截图重新识别")
     p.set_defaults(func=cmd_recognize)
 
     p = sub.add_parser("build", help="由 schedule.json 生成 .ics")
@@ -888,6 +1049,7 @@ def main(argv=None) -> None:
     p = sub.add_parser("publish", help="识别 + 生成 + 同步 iCloud + 推送 GitHub")
     p.add_argument("--no-git", action="store_true", help="不提交推送")
     p.add_argument("--no-caldav", action="store_true", help="不同步 iCloud")
+    p.add_argument("--no-cache", action="store_true", help="不用识别缓存，全部截图重新识别")
     p.add_argument("--alarm", default="auto", help="auto=按通勤时间，off=不提醒，或固定分钟数")
     p.add_argument("--all", action="store_true", help=f"保留全部历史班次（默认滚动保留 {RETAIN_DAYS} 天）")
     p.add_argument("--alarm-days", type=int, default=0, help="alarms.json 覆盖未来几天，0=全部未结束班次（默认 0）")
@@ -903,6 +1065,7 @@ def main(argv=None) -> None:
     p.set_defaults(func=cmd_sync)
 
     p = sub.add_parser("update", help="识别 images/ 下所有截图并重新生成")
+    p.add_argument("--no-cache", action="store_true", help="不用识别缓存，全部截图重新识别")
     p.add_argument("--alarm", default="auto", help="auto=按通勤时间，off=不提醒，或固定分钟数")
     p.add_argument("--all", action="store_true", help=f"保留全部历史班次（默认滚动保留 {RETAIN_DAYS} 天）")
     p.add_argument("--alarm-days", type=int, default=0, help="alarms.json 覆盖未来几天，0=全部未结束班次（默认 0）")
