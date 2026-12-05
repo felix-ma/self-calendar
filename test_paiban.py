@@ -317,6 +317,9 @@ class TestEventLines(PaibanCase):
         lines = paiban._event_lines(self.morning(), STAMP)
         self.assertEqual([x for x in lines if x.startswith("TRIGGER:")],
                          ["TRIGGER:-PT45M", "TRIGGER:-PT15M"])
+        # Match Apple Calendar's native VALARM property order for iOS.
+        first = lines[lines.index("BEGIN:VALARM"):lines.index("END:VALARM") + 1]
+        self.assertEqual(first[1:4], ["ACTION:DISPLAY", "DESCRIPTION:起床洗漱 · 近店", "TRIGGER:-PT45M"])
 
     def test_separate_night_event_with_single_at_start_alarm(self):
         event = dict(self.morning(), full="近店社区健康服务中心")

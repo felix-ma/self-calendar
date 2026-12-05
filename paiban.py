@@ -513,9 +513,13 @@ ALARM_NS = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 def _valarm(e: dict, minutes: int, label: str) -> list:
     uid = str(uuid.uuid5(ALARM_NS, f"{e['uid']}|{label}|{int(minutes)}"))
     trigger = f"-PT{int(minutes)}M" if minutes else "PT0S"
-    return ["BEGIN:VALARM", f"TRIGGER:{trigger}", "ACTION:DISPLAY",
-            f"DESCRIPTION:{_esc(label)}", f"UID:{uid}",
-            f"X-WR-ALARMUID:{uid}", "END:VALARM"]
+    # Keep the same property order as events created by Apple Calendar:
+    # ACTION → DESCRIPTION → TRIGGER → UID → X-WR-ALARMUID.  iOS has
+    # historically displayed imported alarms as “无” when this order was
+    # different, even though the iCalendar properties are otherwise valid.
+    return ["BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_esc(label)}",
+            f"TRIGGER:{trigger}", f"UID:{uid}", f"X-WR-ALARMUID:{uid}",
+            "END:VALARM"]
 
 
 def _event_lines(e: dict, stamp: str, fixed_alarm=None) -> list:
