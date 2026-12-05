@@ -61,10 +61,11 @@ WAKE_LEAD = 30
 # 0 = 旧行为（下班即消失）；--all 仍然导出全部历史。
 RETAIN_DAYS = int(os.environ.get("PAIBAN_RETAIN_DAYS", "31"))
 
-# 早班 / 白班再补一条「前一天晚上」提醒（用户 2026-11-26：提前一晚上通知）。
-# 只给早班、白班；晚班下午才上班，不打扰。
-NIGHT_SHIFTS = {"早班", "白班"}
+# 前一晚提醒放在独立日历：iOS 真机只触发原班次的出发提醒。
+# 所有工作班次都在前一天晚上通知，休息日不会生成事件。
 NIGHT_ALARM = dtime(21, 0)
+NIGHT_CALENDAR = ("排班·前晚提醒", "#5856D6FF")
+NIGHT_ICS = "night-reminders.ics"
 
 PROMPT = """你是排班表识别助手。图片是一张 Excel 排班表截图，通常一行 7 天。
 表头第 1 行是日期（形如 10-19、10/26、11-2），第 2 行是星期（一、二、三、四、五、六、日）。
@@ -478,7 +479,7 @@ def collect_events(schedule: dict, keep_all: bool = False) -> tuple[list, int]:
     return out, skipped
 
 
-def _calendar_header() -> list:
+def _calendar_header(name: str = "排班") -> list:
     return [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -487,7 +488,7 @@ def _calendar_header() -> list:
         "METHOD:PUBLISH",
         "REFRESH-INTERVAL;VALUE=DURATION:PT1H",
         "X-PUBLISHED-TTL:PT1H",
-        "X-WR-CALNAME:排班",
+        f"X-WR-CALNAME:{_esc(name)}",
         f"X-WR-TIMEZONE:{TZID}",
         "BEGIN:VTIMEZONE",
         f"TZID:{TZID}",
@@ -511,7 +512,8 @@ ALARM_NS = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 
 def _valarm(e: dict, minutes: int, label: str) -> list:
     uid = str(uuid.uuid5(ALARM_NS, f"{e['uid']}|{label}|{int(minutes)}"))
-    return ["BEGIN:VALARM", f"TRIGGER:-PT{int(minutes)}M", "ACTION:DISPLAY",
+    trigger = f"-PT{int(minutes)}M" if minutes else "PT0S"
+    return ["BEGIN:VALARM", f"TRIGGER:{trigger}", "ACTION:DISPLAY",
             f"DESCRIPTION:{_esc(label)}", f"UID:{uid}",
             f"X-WR-ALARMUID:{uid}", "END:VALARM"]
 
@@ -527,14 +529,12 @@ def _event_lines(e: dict, stamp: str, fixed_alarm=None) -> list:
         #   1. 人和快捷指令都能读：闹钟与日历提醒用同一个提前量
         #   2. 这一行足够短，不会被 iCalendar 的 75 字节折行切断
         desc = f"预留：{minutes} 分钟\n"
-        if shift in NIGHT_SHIFTS:
-            # 短到不会被折行切断，放在备注前面
-            desc += f"前一晚：{NIGHT_ALARM.strftime('%H:%M')} 提醒\n"
-        if shift in WAKE_SHIFTS:
-            wake = (datetime.combine(day, dtime.fromisoformat(cfg["start"]))
-                    - timedelta(minutes=minutes + WAKE_LEAD))
-            # 同理放最前面，短到不会被折行切断；人和快捷指令都能读
-            desc += f"起床：{wake.strftime('%H:%M')} 洗漱\n"
+    if fixed_alarm != 0:
+        desc += f"前一晚：{NIGHT_ALARM.strftime('%H:%M')} 提醒（独立日历）\n"
+    if minutes and shift in WAKE_SHIFTS:
+        wake = (datetime.combine(day, dtime.fromisoformat(cfg["start"]))
+                - timedelta(minutes=minutes + WAKE_LEAD))
+        desc += f"起床：{wake.strftime('%H:%M')} 洗漱\n"
     desc += f"班次：{shift} {cfg['start']}-{cfg['end']}"
     if cfg.get("note"):
         desc += f"（{cfg['note']}）"
@@ -561,15 +561,6 @@ def _event_lines(e: dict, stamp: str, fixed_alarm=None) -> list:
     lines += [f"DESCRIPTION:{_esc(desc)}", "STATUS:CONFIRMED", "TRANSP:OPAQUE"]
     if minutes:
         alarms = []  # (提前分钟, 标签)，按响铃从早到晚排
-        if shift in NIGHT_SHIFTS:
-            # 前一晚 21:00 提醒：写成相对 DTSTART 的提前量（早班 08:00 → 660 分钟），
-            # 与另外两条保持同一种写法，跨天也不用绝对时刻。
-            night_dt = datetime.combine(day - timedelta(days=1), NIGHT_ALARM, tzinfo=TZOFF)
-            start_dt = datetime.combine(day, dtime.fromisoformat(cfg["start"]), tzinfo=TZOFF)
-            night_label = "明早有班"
-            if e["store"]:
-                night_label += f" · {e['store']}"
-            alarms.append((int((start_dt - night_dt).total_seconds() // 60), night_label))
         if shift in WAKE_SHIFTS:
             wake_label = "起床洗漱"
             if e["store"]:
@@ -579,12 +570,37 @@ def _event_lines(e: dict, stamp: str, fixed_alarm=None) -> list:
         if e["store"]:
             leave_label += f" · {mode}到{e['store']}"
         alarms.append((int(minutes), leave_label))
-        # 早班 / 白班三条：前一晚、起床洗漱、该出发了；晚班只有出发。
-        # 多了不影响 alarms.json 与时钟闹钟（那边仍只有出发一条）。
+        # 早班 / 白班保留起床与出发；晚班只有出发。
         for mins, label in alarms:
             lines += _valarm(e, mins, label)
     lines.append("END:VEVENT")
     return lines
+
+
+def collect_night_events(events: list, alarm=None) -> list:
+    """从同一批排班生成独立提醒；不依赖门店是否有通勤数据。"""
+    if alarm == 0:
+        return []
+    return [dict(e, is_night=True, uid=f"night-{e['uid']}") for e in events]
+
+
+def _night_event_lines(e: dict, stamp: str) -> list:
+    start = datetime.combine(e["day"] - timedelta(days=1), NIGHT_ALARM)
+    end = start + timedelta(minutes=5)
+    shift = e["shift"]
+    place = e["store"]
+    title = f"明天{shift}" + (f" · {place}" if place else "")
+    desc = f"{e['day']} {shift} {e['cfg']['start']}–{e['cfg']['end']}"
+    if e["store"]:
+        desc += f"\n门店：{e['full']}"
+    return [
+        "BEGIN:VEVENT", f"UID:{e['uid']}", f"DTSTAMP:{stamp}",
+        f"DTSTART;TZID={TZID}:{start:%Y%m%dT%H%M%S}",
+        f"DTEND;TZID={TZID}:{end:%Y%m%dT%H%M%S}",
+        f"SUMMARY:{_esc(title)}", f"DESCRIPTION:{_esc(desc)}",
+        "STATUS:CONFIRMED", "TRANSP:TRANSPARENT",
+        *_valarm(e, 0, title), "END:VEVENT",
+    ]
 
 
 def _ics_text(lines: list) -> str:
@@ -603,6 +619,18 @@ def build_ics(schedule: dict, path: Path, alarm=None, keep_all: bool = False) ->
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_ics_text(lines), encoding="utf-8", newline="")
     return len(events), skipped
+
+
+def build_night_ics(schedule: dict, path: Path, alarm=None, keep_all: bool = False) -> int:
+    events, _ = collect_events(schedule, keep_all)
+    reminders = collect_night_events(events, alarm)
+    lines = _calendar_header(NIGHT_CALENDAR[0])
+    stamp = _stamp(schedule)
+    for e in reminders:
+        lines += _night_event_lines(e, stamp)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_ics_text(lines + ["END:VCALENDAR"]), encoding="utf-8", newline="")
+    return len(reminders)
 
 
 ALARM_LABEL = "排班"
@@ -669,7 +697,11 @@ def build_alarms(schedule: dict, path: Path, alarm=None,
 
 
 def event_ics(e: dict, stamp: str, alarm=None) -> str:
-    return _ics_text(_calendar_header() + _event_lines(e, stamp, alarm) + ["END:VCALENDAR"])
+    if e.get("is_night"):
+        lines = _calendar_header(NIGHT_CALENDAR[0]) + _night_event_lines(e, stamp)
+    else:
+        lines = _calendar_header() + _event_lines(e, stamp, alarm)
+    return _ics_text(lines + ["END:VCALENDAR"])
 
 
 # ---------------------------------------------------------------- CalDAV
@@ -908,7 +940,21 @@ def sync_caldav(schedule: dict, keep_all: bool = False, alarm=None) -> tuple[int
         puts += p
         skips += k
         dels += d
-    return puts, skips, dels, "、".join(c for c, _ in SHIFT_CALENDARS.values())
+    cname, color = NIGHT_CALENDAR
+    reminders = collect_night_events(events, alarm)
+    if reminders or cname in cals:
+        cal = _ensure_calendar(home, cals, cname, color, user, pwd)
+        p, k, d = _put_events(cal, reminders, stamp, alarm, user, pwd, cname)
+        puts += p
+        skips += k
+        dels += d
+    return puts, skips, dels, "、".join([*(c for c, _ in SHIFT_CALENDARS.values()), cname])
+
+
+def _write_night_feed(schedule: dict, out: Path, args) -> None:
+    path = out.with_name(NIGHT_ICS if out.name == "schedule.ics" else f"{out.stem}-night-reminders.ics")
+    count = build_night_ics(schedule, path, parse_alarm(args.alarm), args.all)
+    print(f"已生成 {path.name}：{count} 个前晚提醒", file=sys.stderr)
 
 
 def cmd_build(args) -> None:
@@ -920,6 +966,7 @@ def cmd_build(args) -> None:
     kept, skipped = build_ics(schedule, out, parse_alarm(args.alarm), args.all)
     note = f"，清理 {skipped} 个超过 {RETAIN_DAYS} 天的旧班次" if skipped else ""
     print(f"已生成 {args.out}：{kept} 个班次{note}", file=sys.stderr)
+    _write_night_feed(schedule, out, args)
     n, ap = build_alarms(schedule, out.with_name("alarms.json"),
                          parse_alarm(args.alarm), args.all, args.alarm_days)
     print(f"已生成 {ap.name}：{n} 个待建闹钟", file=sys.stderr)
@@ -970,7 +1017,9 @@ def cmd_publish(args) -> None:
     if not schedule_path.exists():
         die("没有 schedule.json")
     schedule = json.loads(schedule_path.read_text(encoding="utf-8"))
-    kept, skipped = build_ics(schedule, ROOT / "docs" / "schedule.ics", parse_alarm(args.alarm), args.all)
+    out = ROOT / "docs" / "schedule.ics"
+    kept, skipped = build_ics(schedule, out, parse_alarm(args.alarm), args.all)
+    _write_night_feed(schedule, out, args)
     note = f"（清理 {skipped} 个超过 {RETAIN_DAYS} 天的旧班次）" if skipped else ""
     print(f"日历：{kept} 个班次{note}", file=sys.stderr)
     n, _ = build_alarms(schedule, ROOT / "docs" / "alarms.json",
@@ -1020,7 +1069,9 @@ def cmd_update(args) -> None:
     if not schedule_path.exists():
         die("没有 schedule.json，无法生成")
     schedule = json.loads(schedule_path.read_text(encoding="utf-8"))
-    kept, skipped = build_ics(schedule, ROOT / "docs" / "schedule.ics", parse_alarm(args.alarm), args.all)
+    out = ROOT / "docs" / "schedule.ics"
+    kept, skipped = build_ics(schedule, out, parse_alarm(args.alarm), args.all)
+    _write_night_feed(schedule, out, args)
     note = f"，清理 {skipped} 个超过 {RETAIN_DAYS} 天的旧班次" if skipped else ""
     print(f"已生成 docs/schedule.ics：{kept} 个班次{note}", file=sys.stderr)
     n, _ = build_alarms(schedule, ROOT / "docs" / "alarms.json",

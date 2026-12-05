@@ -1,6 +1,6 @@
 # 排班日历 · 项目约定
 
-排班表截图 → 结构化排班 → `.ics` → iCloud 三日历 + GitHub Pages 预览。
+排班表截图 → 结构化排班 → `.ics` → iCloud 四日历 + GitHub Pages 预览。
 仓库：<https://github.com/felix-ma/self-calendar>
 
 ## 命令
@@ -8,7 +8,7 @@
 ```bash
 cd /root/workspace/paiban
 python3 paiban.py status        # 未结束班次 + 仓库状态
-python3 paiban.py build         # 由 schedule.json 生成 docs/schedule.ics
+python3 paiban.py build         # 由 schedule.json 生成班次与前晚提醒 .ics
 python3 paiban.py sync-caldav   # 只同步 iCloud
 python3 paiban.py update        # 识别 images/ 全部 + 生成 ics
 python3 paiban.py publish       # 识别 + 生成 + 同步 + 提交推送
@@ -70,7 +70,8 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 | `schedule.json` | `days[]`：date / shift / store |
 | `places.json` | 门店全称、地址 |
 | `commute.json` | 起点、坐标、车程、通勤方式 |
-| `docs/schedule.ics` | 生成结果，Pages 提供 |
+| `docs/schedule.ics` | 班次订阅源，Pages 提供 |
+| `docs/night-reminders.ics` | 独立的前晚提醒订阅源 |
 | `docs/index.html` | 预览页，运行时拉 ics，只列未结束的班次 |
 | `test_paiban.py` | 主程序回归测试 |
 | `.cache/` | 本机缓存（已 gitignore）：`recognize.json` 识别结果、`caldav.json` 同步状态 |
@@ -79,8 +80,8 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 
 - 订阅源：<https://felix-ma.github.io/self-calendar/schedule.ics>
 - 页面：<https://felix-ma.github.io/self-calendar/>（月历 + 订阅按钮）
-- iCloud 三个日历：`排班·早班`（绿）/ `排班·晚班`（橙）/ `排班·白班`（粉）
-- 共享给别人时三个日历要**分别共享**；共享后 `VALARM` 会一起带过去，提醒不会退化
+- iCloud 四个日历：`排班·早班`（绿）/ `排班·晚班`（橙）/ `排班·白班`（粉）/ `排班·前晚提醒`（紫）
+- 共享给别人时要**分别共享**，前晚通知需要单独接受新日历。
 - `docs/alarms.json`：全部未结束班次的闹钟清单（`at`/`time`/`start`/`shift`/`label`/`commute`/`lead`），
   `--alarm-days N` 可只看未来 N 天，默认 0 = 不截断。
   **只有 `alarms[]` 全清单，没有 `due`/`next`**：这份文件是发布时的快照，可能几天不更新，
@@ -153,15 +154,8 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 - 某家可加 `"mode": "ebike"|"taxi"` 覆盖 5 km 规则；`approx: true` 表示坐标是近似值，用户纠正时以配置为准。
 - 用户说「提醒太早/太晚」：调 `traffic_factor` / `extra_min`，或该店的 `drive_min`，再发布。
 - `--alarm off` 关闭提醒，`--alarm N` 统一提前 N 分钟。
-- **早班 / 白班写三个 `VALARM`**：最先是「前一晚 21:00 明早有班」
-  （`TRIGGER` 用相对 DTSTART 的分钟数，早班 08:00 → `-PT660M`，跨天也这么写，
-  不用绝对时刻），再「起床洗漱」（`TRIGGER:-PT{minutes+WAKE_LEAD}M`），
-  最后「该出发了」（`TRIGGER:-PT{minutes}M`）；晚班只写出发那一个。
-  `NIGHT_SHIFTS = {"早班", "白班"}` + `NIGHT_ALARM = 21:00` 在 `paiban.py` 顶部，
-  用户 2026-11-26 明确「提前一晚上通知」，只给早班白班、晚班不打扰。
-  `WAKE_LEAD` 默认 30 分钟，`WAKE_SHIFTS = {"早班", "白班"}`，都在 `paiban.py` 顶部。
-  备注里对应三行短文本 `前一晚：21:00 提醒`、`起床：HH:MM 洗漱` 与
-  `通勤：…，HH:MM 出发`（都放在备注最前面，短到不会被 75 字节折行切断）。
+- **所有工作班次都在前一晚 21:00 提醒**（2026-11-29 用户改为早、白、晚班都要，休息日不提醒）。iOS 真机只触发原事件的出发提醒，所以前晚提醒拆成独立事件：`DTSTART` 为班次前一晚 21:00，`TRIGGER:PT0S`，只有一个 `VALARM`，UID 为原班次 UID 加 `night-` 前缀；用 `docs/night-reminders.ics` 和独立的 iCloud「排班·前晚提醒」日历。`--alarm off` 不生成前晚提醒。
+- 原班次早班 / 白班仍写起床和出发，晚班只写出发；`WAKE_LEAD` 默认 30 分钟。原班次的 `前一晚：21:00 提醒（独立日历）` 仅供页面和人阅读，不代表班次事件自带这条提醒。
 - **时钟闹钟仍然只有一条**：`docs/alarms.json` 的 `at` / `time` 不变，早班白班
   多一个 `wake` 字段只作参考。用户 2026-11-13 明确「先只改日历提醒」，
   别顺手把快捷指令改成建两条，那要重装并真机验证。
@@ -176,10 +170,10 @@ export DEEPSEEK_API_KEY="$($PWD/.venv/bin/python -c "import yaml;print(yaml.safe
 
 - **识别天数不对**：脚本自动重试一次；仍失败就看报错里的原始 JSON，多半是截图不完整。
 - **姓名认错**：不影响结果，姓名不写进任何文件。
-- **iCloud 日历被删**：`sync-caldav` 会按三个固定名字自动新建并设色。
+- **iCloud 日历被删**：`sync-caldav` 会按固定名字自动新建所需日历并设色。
 - 旧「排班表」日历已删除，不要往这个名字里写事件。
 - 「家庭」是 Apple 家庭共享自动生成的日历，DELETE 后 iCloud 会立刻用新 ID 重建；只能在日历 App 里取消勾选隐藏，不要反复删。
-- **iOS 没有颜色**：系统日历不支持单事件颜色，只能按日历拆；三个日历分别共享后对方也能看到颜色。
+- **iOS 没有颜色**：系统日历不支持单事件颜色，只能按日历拆；各日历分别共享后对方也能看到颜色。
 - **iOS 提醒不按事件走**：多半是加了网页订阅日历（webcal），iOS 对订阅日历不采用 `VALARM`；改用 iCloud 共享日历。
 - **Pages 没更新**：push 后等 30–60 秒；页面每次打开实时读 ics。
 - **推送失败**：检查 SSH 部署密钥（`ssh -T git@github.com`）和远端 `origin`。
@@ -194,7 +188,7 @@ python3 -m unittest test_paiban -v                     # 主程序回归测试
 
 主程序测试（`test_paiban.py`，只用标准库）覆盖：normalize_week（别名、跨年、
 错误信息）、_fold 折行边界、alarm_info（电动车/打车/强制 mode/上下限）、
-collect_events 的 31 天窗口边界、VALARM 形状（早班三条、晚班一条、
+collect_events 的 31 天窗口边界、VALARM 形状（早班两条、晚班一条、独立前晚事件一条、
 UID == X-WR-ALARMUID、页面四个备注正则能匹配）、build_ics / build_alarms
 的确定性与截断、识别缓存（命中 / --no-cache / 指纹变化 / 损坏当空 / 失败落盘 /
 只存 normalize 后结果）、CalDAV 跳过逻辑（本地假 HTTP 服务器直接测 `_put_events`：

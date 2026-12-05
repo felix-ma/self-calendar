@@ -8,7 +8,7 @@
 - _fold：RFC 5545 折行边界（≤75 字节、UTF-8 不拆、展开还原）
 - alarm_info：电动车 / 打车 / 强制 mode / 未知门店 / 上下限
 - collect_events：31 天滚动窗口的边界、休息与未知班次、排序、UID 稳定
-- _event_lines：早班三条 VALARM、晚班一条、UID == X-WR-ALARMUID、
+- _event_lines：早班两条 VALARM、晚班一条、独立前晚事件一条、UID == X-WR-ALARMUID、
   页面四个备注正则能匹配生成的 DESCRIPTION
 - build_ics / build_alarms：确定性输出、折行、排序、days 截断
 - 识别缓存：命中、--no-cache、指纹变化（模型 / 提示词 / 图片）、损坏当空、
@@ -313,17 +313,46 @@ class TestEventLines(PaibanCase):
                     .replace("\\,", ",").replace("\\;", ";")
         return ""
 
-    def test_morning_three_valarms(self):
+    def test_morning_only_wake_and_departure_valarms(self):
         lines = paiban._event_lines(self.morning(), STAMP)
         self.assertEqual([x for x in lines if x.startswith("TRIGGER:")],
-                         ["TRIGGER:-PT660M", "TRIGGER:-PT45M", "TRIGGER:-PT15M"])
+                         ["TRIGGER:-PT45M", "TRIGGER:-PT15M"])
+
+    def test_separate_night_event_with_single_at_start_alarm(self):
+        event = dict(self.morning(), full="近店社区健康服务中心")
+        night, late = paiban.collect_night_events([event, self.evening()])
+        self.assertIn("SUMMARY:明天晚班", paiban.event_ics(late, STAMP))
+        self.assertEqual(night["uid"], "night-" + event["uid"])
+        body = paiban.event_ics(night, STAMP)
+        self.assertIn("X-WR-CALNAME:排班·前晚提醒", body)
+        self.assertIn("SUMMARY:明天早班 · 近店\r\n", body)
+        self.assertIn("DESCRIPTION:明天早班 · 近店\r\n", body)
+        self.assertIn("DTSTART;TZID=Asia/Shanghai:20261129T210000", body)
+        self.assertIn("TRANSP:TRANSPARENT", body)
+        self.assertEqual([x for x in body.splitlines() if x.startswith("TRIGGER:")],
+                         ["TRIGGER:PT0S"])
+        lines = body.split("BEGIN:VALARM\r\n", 1)[1].splitlines()
+        self.assertEqual(next(x[4:] for x in lines if x.startswith("UID:")),
+                         next(x[14:] for x in lines if x.startswith("X-WR-ALARMUID:")))
+        self.assertEqual(paiban.collect_night_events([event], alarm=0), [])
+
+    def test_night_feed_is_separate_and_can_be_empty(self):
+        data = sched(("2026-12-01", "白班", ""), ("2026-12-02", "晚班", "远店"))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "night-reminders.ics"
+            self.assertEqual(paiban.build_night_ics(data, path), 2)
+            body = path.read_text()
+            self.assertIn("DTSTART;TZID=Asia/Shanghai:20261130T210000", body)
+            self.assertIn("SUMMARY:明天白班", body)
+            self.assertEqual(paiban.build_night_ics(data, path, alarm=0), 0)
+            self.assertNotIn("BEGIN:VEVENT", path.read_text())
 
     def test_evening_one_valarm(self):
         lines = paiban._event_lines(self.evening(), STAMP)
         self.assertEqual([x for x in lines if x.startswith("TRIGGER:")],
                          ["TRIGGER:-PT30M"])
         desc = self.desc_of(self.evening())
-        self.assertNotIn("前一晚：", desc)
+        self.assertIn("前一晚：21:00 提醒（独立日历）", desc)
         self.assertNotIn("起床：", desc)
         self.assertIn("通勤：打车 11.8 km，14:30 出发", desc)
 
@@ -334,7 +363,7 @@ class TestEventLines(PaibanCase):
         lines = body1.split("\r\n")
         uids = [x[4:] for x in lines if x.startswith("UID:") and "@" not in x]
         pairs = [x[len("X-WR-ALARMUID:"):] for x in lines if x.startswith("X-WR-ALARMUID:")]
-        self.assertEqual(len(uids), 3)
+        self.assertEqual(len(uids), 2)
         self.assertEqual(uids, pairs)
 
     def test_page_regexes_match_description(self):
