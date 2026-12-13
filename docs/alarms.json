@@ -1,21 +1,10 @@
 {
-  "generated_at": "2026-12-12T13:02:44",
+  "generated_at": "2026-12-13T22:04:20",
   "timezone": "Asia/Shanghai",
   "label_prefix": "排班",
   "window_days": 0,
-  "count": 5,
+  "count": 4,
   "alarms": [
-    {
-      "label": "排班·晚班",
-      "at": "2026-12-12T14:45:00",
-      "start": "2026-12-12T15:00:00",
-      "time": "14:45",
-      "start_time": "15:00",
-      "date": "2026-12-12",
-      "shift": "晚班",
-      "commute": "骑电动车",
-      "lead": 15
-    },
     {
       "label": "排班·早班",
       "at": "2026-12-15T07:30:00",
