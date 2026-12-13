@@ -593,7 +593,9 @@ def _night_event_lines(e: dict, stamp: str) -> list:
     end = start + timedelta(minutes=5)
     shift = e["shift"]
     place = e["store"]
-    title = f"明天{shift}" + (f" · {place}" if place else "")
+    # 用户 2026-12-13：标题从「明天早班」改为带星期（如「周二早班」）
+    wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[e["day"].weekday()]
+    title = f"{wd}{shift}" + (f" · {place}" if place else "")
     desc = f"{e['day']} {shift} {e['cfg']['start']}–{e['cfg']['end']}"
     if e["store"]:
         desc += f"\n门店：{e['full']}"

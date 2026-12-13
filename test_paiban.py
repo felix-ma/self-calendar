@@ -324,12 +324,13 @@ class TestEventLines(PaibanCase):
     def test_separate_night_event_with_single_at_start_alarm(self):
         event = dict(self.morning(), full="近店社区健康服务中心")
         night, late = paiban.collect_night_events([event, self.evening()])
-        self.assertIn("SUMMARY:明天晚班", paiban.event_ics(late, STAMP))
+        # 2026-11-30 周一：前晚提醒标题带星期（用户 2026-12-13）
+        self.assertIn("SUMMARY:周二晚班", paiban.event_ics(late, STAMP))
         self.assertEqual(night["uid"], "night-" + event["uid"])
         body = paiban.event_ics(night, STAMP)
         self.assertIn("X-WR-CALNAME:排班·前晚提醒", body)
-        self.assertIn("SUMMARY:明天早班 · 近店\r\n", body)
-        self.assertIn("DESCRIPTION:明天早班 · 近店\r\n", body)
+        self.assertIn("SUMMARY:周一早班 · 近店\r\n", body)
+        self.assertIn("DESCRIPTION:周一早班 · 近店\r\n", body)
         self.assertIn("DTSTART;TZID=Asia/Shanghai:20261129T210000", body)
         self.assertIn("TRANSP:TRANSPARENT", body)
         self.assertEqual([x for x in body.splitlines() if x.startswith("TRIGGER:")],
@@ -346,7 +347,7 @@ class TestEventLines(PaibanCase):
             self.assertEqual(paiban.build_night_ics(data, path), 2)
             body = path.read_text()
             self.assertIn("DTSTART;TZID=Asia/Shanghai:20261130T210000", body)
-            self.assertIn("SUMMARY:明天白班", body)
+            self.assertIn("SUMMARY:周二白班", body)
             self.assertEqual(paiban.build_night_ics(data, path, alarm=0), 0)
             self.assertNotIn("BEGIN:VEVENT", path.read_text())
 
